@@ -14,7 +14,7 @@
 
 typedef struct {
     uint32_t freq[256];
-    uint64_t cum[257];   /* cum[b] = сумма частот всех байтов меньше b; cum[256] = total */
+    uint64_t cum[257];   // cum[b] = сумма частот всех байтов меньше b; cum[256] = total
 } Model;
 
 static void build_cumulative(Model *m)
@@ -23,6 +23,124 @@ static void build_cumulative(Model *m)
     for (int b = 0; b < 256; b++)
         m->cum[b + 1] = m->cum[b] + m->freq[b];
 }
+
+typedef struct {
+    FILE    *file;
+    unsigned buffer;     // накопленные биты
+    int      bits;       // сколько бит накоплено
+} BitWriter;
+
+static void put_bit(BitWriter *w, int bit)
+{
+    w->buffer = (w->buffer << 1) | (unsigned)bit;
+    if (++w->bits == 8) {
+        fputc((int)w->buffer, w->file);
+        w->buffer = 0;
+        w->bits = 0;
+    }
+}
+
+static void put_bit_and_pending(BitWriter *w, int bit, uint64_t *pending)
+{
+    put_bit(w, bit);
+    for (; *pending > 0; (*pending)--)
+        put_bit(w, !bit);
+}
+
+
+static void encode(const uint8_t *data, size_t size, const Model *m, BitWriter *w)
+{
+    uint64_t low = 0, high = TOP, pending = 0;
+    uint64_t total = m->cum[256];
+
+    for (size_t i = 0; i < size; i++) {
+        uint64_t range = high - low + 1;
+        high = low + range * m->cum[data[i] + 1] / total - 1;
+        low  = low + range * m->cum[data[i]]     / total;
+
+        for (;;) {
+            if (high < HALF) {
+                put_bit_and_pending(w, 0, &pending);
+            } else if (low >= HALF) {
+                put_bit_and_pending(w, 1, &pending);
+                low -= HALF;
+                high -= HALF;
+            } else if (low >= QUARTER && high < THREE_QUARTERS) {
+                pending++;
+                low -= QUARTER;
+                high -= QUARTER;
+            } else {
+                break;
+            }
+            low <<= 1;
+            high = (high << 1) | 1;
+        }
+    }
+
+    pending++;
+    put_bit_and_pending(w, low >= QUARTER, &pending);
+
+    while (w->bits != 0)
+        put_bit(w, 0);
+}
+
+
+typedef struct {
+    const uint8_t *data;
+    size_t         size;
+    size_t         pos;      // номер бита от начала потока
+} BitReader;
+
+static int get_bit(BitReader *r)
+{
+    size_t byte = r->pos / 8;
+    if (byte >= r->size)
+        return 0;
+    int bit = (r->data[byte] >> (7 - r->pos % 8)) & 1;
+    r->pos++;
+    return bit;
+}
+
+static void decode(const Model *m, BitReader *r, uint8_t *out, size_t size)
+{
+    uint64_t low = 0, high = TOP, value = 0;
+    uint64_t total = m->cum[256];
+
+    for (int i = 0; i < CODE_BITS; i++)
+        value = (value << 1) | (uint64_t)get_bit(r);
+
+    for (size_t i = 0; i < size; i++) {
+        uint64_t range = high - low + 1;
+        uint64_t scaled = ((value - low + 1) * total - 1) / range;
+
+        int b = 0;
+        while (b < 255 && m->cum[b + 1] <= scaled)
+            b++;
+        out[i] = (uint8_t)b;
+
+        high = low + range * m->cum[b + 1] / total - 1;
+        low  = low + range * m->cum[b]     / total;
+
+        for (;;) {
+            if (high < HALF) {
+            } else if (low >= HALF) {
+                low -= HALF;
+                high -= HALF;
+                value -= HALF;
+            } else if (low >= QUARTER && high < THREE_QUARTERS) {
+                low -= QUARTER;
+                high -= QUARTER;
+                value -= QUARTER;
+            } else {
+                break;
+            }
+            low <<= 1;
+            high = (high << 1) | 1;
+            value = (value << 1) | (uint64_t)get_bit(r);
+        }
+    }
+}
+
 
 static uint8_t *read_file(const char *path, size_t *size)
 {
@@ -45,8 +163,22 @@ static void write_le(FILE *f, uint64_t value, int bytes)
         fputc((int)((value >> (8 * i)) & 0xFF), f);
 }
 
+static uint64_t read_le(const uint8_t *p, int bytes)
+{
+    uint64_t value = 0;
+    for (int i = 0; i < bytes; i++)
+        value |= (uint64_t)p[i] << (8 * i);
+    return value;
+}
+
+static double elapsed(clock_t start)
+{
+    return (double)(clock() - start) / CLOCKS_PER_SEC;
+}
+
 static int compress_file(const char *in_path, const char *out_path)
 {
+    clock_t start = clock();
     size_t size = 0;
     uint8_t *data = read_file(in_path, &size);
     if (!data) {
@@ -65,7 +197,7 @@ static int compress_file(const char *in_path, const char *out_path)
         free(data);
         return 1;
     }
-    if (size == 0) {                       /* пустой файл -> пустой файл */
+    if (size == 0) {                       // пустой файл -> пустой файл
         fclose(out);
         free(data);
         printf("Файл пуст\n");
@@ -89,9 +221,18 @@ static int compress_file(const char *in_path, const char *out_path)
             write_le(out, model.freq[b], 4);
         }
     }
-
+    
+    BitWriter writer = { out, 0, 0 };
+    encode(data, size, &model, &writer);
+    
+    long compressed = ftell(out);
     fclose(out);
     free(data);
+
+    printf("Исходный размер: %zu байт\n", size);
+    printf("Сжатый размер: %ld байт\n", compressed);
+    printf("Степень сжатия: %.1f%%\n", ((double)size - compressed) / size * 100.0);
+    printf("Затраченное время: %.3f с\n", elapsed(start));
     return 0;
 }
 static int decompress_file(const char *in_path, const char *out_path)
