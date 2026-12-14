@@ -14,7 +14,7 @@
 
 typedef struct {
     uint32_t freq[256];
-    uint64_t cum[257];   // cum[b] = сумма частот всех байтов меньше b; cum[256] = total
+    uint64_t cum[257];
 } Model;
 
 static void build_cumulative(Model *m)
@@ -235,11 +235,75 @@ static int compress_file(const char *in_path, const char *out_path)
     printf("Затраченное время: %.3f с\n", elapsed(start));
     return 0;
 }
+
+
 static int decompress_file(const char *in_path, const char *out_path)
 {
-    (void)in_path;
-    (void)out_path;
-    return 1;
+    clock_t start = clock();
+
+    size_t file_size = 0;
+    uint8_t *file = read_file(in_path, &file_size);
+    if (!file) {
+        printf("Ошибка чтения\n");
+        return 1;
+    }
+
+    size_t out_size = 0;
+    uint8_t *result = NULL;
+
+    if (file_size > 0) {
+        if (file_size < 6) {
+            printf("Ошибка: повреждённый файл\n");
+            free(file);
+            return 1;
+        }
+        size_t symbols = (size_t)read_le(file, 2);
+        out_size = (size_t)read_le(file + 2, 4);
+        size_t header = 6 + symbols * 5;
+        if (symbols < 1 || symbols > 256 || file_size < header) {
+            printf("Ошибка: повреждённая таблица частот\n");
+            free(file);
+            return 1;
+        }
+
+        Model model = {0};
+        for (size_t i = 0; i < symbols; i++) {
+            const uint8_t *entry = file + 6 + i * 5;
+            model.freq[entry[0]] = (uint32_t)read_le(entry + 1, 4);
+        }
+        build_cumulative(&model);
+        if (model.cum[256] == 0) {
+            printf("Ошибка: нулевая сумма частот\n");
+            free(file);
+            return 1;
+        }
+
+        result = malloc(out_size > 0 ? out_size : 1);
+        if (!result) {
+            printf("Ошибка: не хватает памяти\n");
+            free(file);
+            return 1;
+        }
+        BitReader reader = { file + header, file_size - header, 0 };
+        decode(&model, &reader, result, out_size);
+    }
+
+    FILE *out = fopen(out_path, "wb");
+    if (!out) {
+        printf("Ошибка записи\n");
+        free(result);
+        free(file);
+        return 1;
+    }
+    if (out_size > 0)
+        fwrite(result, 1, out_size, out);
+    fclose(out);
+
+    printf("Распаковано: %zu байт\n", out_size);
+    printf("Затраченное время: %.3f с\n", elapsed(start));
+    free(result);
+    free(file);
+    return 0;
 }
 
 int main(int argc, char *argv[])
